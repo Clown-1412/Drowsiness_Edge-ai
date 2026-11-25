@@ -56,7 +56,7 @@ class SerialDebugger:
         Args:
             level_id: Mã trạng thái tài xế (0–3) từ StateMachine / Payload.
             face_detected: Khuôn mặt có đang được theo dõi hay không.
-            payload_bytes: Gói tin đã đóng gói (``DMSPayload.to_bytes()``).
+            payload_bytes: Gói tin 2-byte đã đóng gói kèm CRC-8 (``CANPayload.to_bytes()``).
             current_time: ``time.time()`` hiện tại (tránh gọi lại bên trong).
 
         Returns:

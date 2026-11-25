@@ -29,7 +29,8 @@ class Renderer:
              payload: CANPayload, face_detected: bool,
              alert_ecu_connected: bool = False,
              alert_ecu_state: int = 0,
-             alert_ecu_hw_health: int = 0x07,
+             alert_ecu_sd_ok: bool = False,
+             alert_ecu_i2s_ok: bool = False,
              hud_overlay_enabled: bool = True,
              face_bbox_enabled: bool = True,
              face_bbox: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
@@ -46,9 +47,10 @@ class Renderer:
             camera_fps:           FPS hiển thị camera
             payload:              CANPayload object
             face_detected:        True nếu có mặt
-            alert_ecu_connected:  True nếu ECU Alert ESP32 đang phản hồi
+            alert_ecu_connected:  True nếu ECU Alert ESP32 đang phản hồi hợp lệ
             alert_ecu_state:      Trạng thái cảnh báo đang thực thi trên ESP32
-            alert_ecu_hw_health:  Bitfield sức khỏe phần cứng ESP32
+            alert_ecu_sd_ok:      Trạng thái MicroSD từ ESP32
+            alert_ecu_i2s_ok:     Trạng thái I2S DAC từ ESP32
             hud_overlay_enabled:  Bật/tắt toàn bộ bảng HUD Overlay dưới đáy màn hình
             face_bbox_enabled:    Bật/tắt Bounding Box tracking khuôn mặt
             face_bbox:            Tọa độ (x1, y1, x2, y2) của khuôn mặt
@@ -151,11 +153,11 @@ class Renderer:
                 0.48, (0, 255, 255), 1
             )
 
-            # ── Dòng 4: Payload CAN 8-byte hex ──
+            # ── Dòng 4: Payload CAN 2-byte hex (DLC=2 + CRC-8) ──
             payload_info = payload.to_display_dict()
             cv2.putText(
                 frame,
-                f"CAN 8B: {payload_info['hex']}",
+                f"CAN 2B: {payload_info['hex']}",
                 (20, h - overlay_height + 125), cv2.FONT_HERSHEY_SIMPLEX,
                 0.55, (0, 200, 255), 2
             )
@@ -164,21 +166,19 @@ class Renderer:
             cv2.putText(
                 frame,
                 f"State: {payload_info['state']} | Face: {payload_info['tracking']} | "
-                f"Alert: {payload_info['alert']} | AC: {payload_info['alive']}",
+                f"Buf: {payload_info['buffer']}",
                 (20, h - overlay_height + 153), cv2.FONT_HERSHEY_SIMPLEX,
                 0.44, (200, 200, 200), 1
             )
 
             # ── Dòng 6: ECU Alert HUD ──
             if alert_ecu_connected:
-                # Giải mã sức khỏe phần cứng
-                sd_ok     = "OK" if (alert_ecu_hw_health & 0x01) else "ERR"
-                i2s_ok    = "OK" if (alert_ecu_hw_health & 0x02) else "ERR"
-                buz_ok    = "OK" if (alert_ecu_hw_health & 0x04) else "ERR"
-                hw_all_ok = (alert_ecu_hw_health & 0x07) == 0x07
+                sd_ok = "OK" if alert_ecu_sd_ok else "ERR"
+                i2s_ok = "OK" if alert_ecu_i2s_ok else "ERR"
+                hw_all_ok = alert_ecu_sd_ok and alert_ecu_i2s_ok
 
                 ecu_state_name = _ECU_STATE_NAMES.get(alert_ecu_state, "???")
-                hw_label = "OK" if hw_all_ok else f"SD:{sd_ok} I2S:{i2s_ok} BUZ:{buz_ok}"
+                hw_label = "OK" if hw_all_ok else f"SD:{sd_ok} I2S:{i2s_ok}"
 
                 hud_text = f"[ECU ALERT: CONNECTED | HW: {hw_label} | Act: {ecu_state_name}]"
                 hud_color = (0, 255, 0)  # Xanh lá khi kết nối bình thường

@@ -2,25 +2,23 @@
 CAN Sender — Driver truyền phát CAN Bus chạy nền đa luồng.
 Quản lý kết nối SocketCAN (RK3588) hoặc Virtual CAN (PC dev test).
 
-Phiên bản 2.0: Hỗ trợ giao tiếp 2 chiều (Bidirectional CAN)
-  - Phát frame 0x200 (DMS Command/Status) theo chu kỳ 5Hz.
-  - Nhận frame 0x201 (Alert Feedback/Telemetry) từ ECU Alert ESP32.
-  - Cập nhật trạng thái kết nối và sức khỏe phần cứng của ECU Alert vào SharedState.
-
-Đặc điểm kiến trúc:
-  - Tách biệt hoàn toàn khỏi Main Thread và Inference Thread (daemon thread).
-  - Sử dụng collections.deque(maxlen=1) làm buffer truyền (non-blocking, latest-value-wins).
-  - Định kỳ phát tín hiệu (cyclic transmission) theo chu kỳ send_interval.
-  - Tự động quản lý và tăng Alive Counter (0 to 15 rolling counter).
-  - Tự phục hồi (reconnect cooldown) khi đứt kết nối hoặc bus-off mà không làm crash app.
+Phiên bản 2.1: Giao tiếp 2 chiều gọn nhẹ có E2E CRC-8 & Alive Check
+  - Phát frame 0x200 (DLC=2, DMS Command + Alive + CRC-8/AUTOSAR) theo chu kỳ 5Hz.
+  - Nhận frame 0x201 (DLC=3, Alert Feedback + echo_alive + esp32_alive + CRC-8) từ ESP32.
+  - Kiểm tra cả esp32_alive (sức sống firmware ESP32) và echo_alive (đường truyền 0x200 tới ESP32)
+    gắn trực tiếp với watchdog_timeout (1.5s).
 """
-import sys
 import time
 import threading
 from collections import deque
 from typing import Optional
 
-from src.payload.can_payload import CANPayload
+from src.payload.can_payload import (
+    CAN_DLC_ALERT_FEEDBACK,
+    CANPayload,
+    decode_can_feedback,
+    encode_can_command,
+)
 
 # ── Import python-can an toàn ──
 try:
@@ -46,18 +44,7 @@ _ALERT_STATE_NAMES = {0: "IDLE", 1: "DROWSY", 2: "DOZING", 3: "NO_FACE"}
 class CANSenderThread(threading.Thread):
     """
     Thread truyền phát CAN Bus nền, tối ưu hiệu năng song song và chống tranh bus.
-    Phiên bản 2.0: Hỗ trợ nhận phản hồi từ ECU Alert (0x201).
-
-    Args:
-        interface: Loại driver python-can ('socketcan' trên RK3588, 'virtual' trên PC dev).
-        channel: Kênh CAN ('can0' trên RK3588, 'vcan0' cho virtual).
-        can_id: Arbitration ID phát (mặc định: 0x200 standard 11-bit).
-        feedback_id: Arbitration ID nhận phản hồi (mặc định: 0x201).
-        baudrate: Tốc độ bit (mặc định: 500000 bps).
-        send_interval: Chu kỳ phát định kỳ (mặc định: 0.2s = 5Hz).
-        watchdog_timeout: Thời gian tối đa chờ phản hồi ECU Alert (giây).
-        enabled: False để bỏ qua kết nối phần cứng khi chạy test.
-        shared_state: SharedState object để ghi nhận trạng thái ECU Alert.
+    Hỗ trợ E2E CRC-8/AUTOSAR và kiểm tra alive counter hai chiều (0x200 <-> 0x201).
     """
 
     _RECONNECT_COOLDOWN = 5.0  # giây giữa các lần thử mở lại bus khi có lỗi
@@ -89,15 +76,20 @@ class CANSenderThread(threading.Thread):
         self._payload_slot: deque = deque(maxlen=1)
         self._last_payload: Optional[CANPayload] = None
 
-        # Alive Counter quản lý nội bộ bởi sender (0..15 rolling counter)
+        # Alive Counter phát đi (0..15 rolling counter)
         self._alive_counter: int = 0
+        self._has_sent_command: bool = False
 
         self._stopped: bool = False
         self._bus = None
         self._last_reconnect_attempt: float = 0.0
 
-        # Trạng thái phản hồi từ ECU Alert
-        self._last_feedback_time: float = 0.0
+        # Trạng thái kiểm tra alive & watchdog từ ECU Alert (0x201)
+        self._has_received_feedback: bool = False
+        self._prev_esp32_alive: Optional[int] = None
+        self._prev_echo_alive: Optional[int] = None
+        self._last_esp32_alive_time: float = 0.0
+        self._last_echo_alive_time: float = 0.0
         self._alert_ecu_connected: bool = False
 
         if self.enabled:
@@ -112,7 +104,7 @@ class CANSenderThread(threading.Thread):
 
     @property
     def alert_ecu_connected(self) -> bool:
-        """True nếu ECU Alert ESP32 đang phản hồi trong khoảng watchdog."""
+        """True nếu ECU Alert ESP32 có cả esp32_alive và echo_alive tiến triển trong watchdog."""
         return self._alert_ecu_connected
 
     def _connect(self):
@@ -128,13 +120,14 @@ class CANSenderThread(threading.Thread):
         try:
             kwargs = {}
             # Trên Linux SocketCAN, bitrate được cấu hình ở mức OS (ip link set can0).
-            # Không truyền bitrate vào Bus(...) để tránh lỗi quyền root / OS permission.
             if self.baudrate > 0 and self.interface not in ("virtual", "socketcan"):
                 kwargs["bitrate"] = self.baudrate
 
             self._bus = can.Bus(interface=self.interface, channel=self.channel, **kwargs)
-            _safe_print(f"[CAN] Ket noi thanh cong toi {self.interface}:{self.channel} "
-                        f"(TX=0x{self.can_id:X}, RX=0x{self.feedback_id:X})")
+            _safe_print(
+                f"[CAN] Ket noi thanh cong toi {self.interface}:{self.channel} "
+                f"(TX=0x{self.can_id:X}, RX=0x{self.feedback_id:X})"
+            )
             if self._shared_state is not None:
                 with self._shared_state.lock:
                     self._shared_state.can_bus_ok = True
@@ -159,8 +152,8 @@ class CANSenderThread(threading.Thread):
 
     def post(self, payload: CANPayload):
         """
-        Main Thread hoặc Inference Thread gọi hàm này để cập nhật payload mới nhất.
-        Hàm hoàn toàn non-blocking: chỉ ghi đè vào deque(maxlen=1).
+        Main Thread gọi hàm này để cập nhật payload mới nhất.
+        Hoàn toàn non-blocking: chỉ ghi đè vào deque(maxlen=1).
         """
         self._payload_slot.append(payload)
 
@@ -168,49 +161,41 @@ class CANSenderThread(threading.Thread):
 
     def run(self):
         """Vòng lặp gửi dữ liệu định kỳ trên thread riêng."""
-        _safe_print("[CAN] CAN Sender thread started (Bidirectional mode)")
+        _safe_print("[CAN] CAN Sender thread started (Bidirectional E2E mode)")
 
         while not self._stopped:
             start_time = time.time()
 
-            # Lấy payload mới nhất nếu có trong slot
             if len(self._payload_slot) > 0:
                 self._last_payload = self._payload_slot.pop()
 
             if self.enabled and self._last_payload is not None:
                 self._send_frame(self._last_payload)
 
-            # Nhận phản hồi từ ECU Alert (non-blocking)
             if self.enabled:
                 self._recv_feedback()
 
-            # Cập nhật trạng thái watchdog ECU Alert
             self._update_watchdog()
 
-            # Cập nhật trạng thái CAN Bus vào SharedState
             if self._shared_state is not None:
                 with self._shared_state.lock:
                     self._shared_state.can_bus_ok = self.is_connected
 
-            # Giữ nhịp gửi định kỳ theo send_interval (5Hz)
             elapsed = time.time() - start_time
             sleep_time = self.send_interval - elapsed
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
     def _send_frame(self, payload: CANPayload):
-        """Đóng gói và gửi một CAN frame."""
-        if not self.is_connected:
-            if not self._try_reconnect():
-                payload.can_bus_ok = False
-                return
+        """Đóng gói cục bộ (2 bytes + CRC-8) và gửi CAN frame 0x200."""
+        if not self.is_connected and not self._try_reconnect():
+            return
 
-        # Gán Alive Counter vào payload và tăng rolling counter
-        payload.alive_counter = self._alive_counter
-        payload.can_bus_ok = True
-        self._alive_counter = (self._alive_counter + 1) & 0x0F
-
-        data = payload.to_bytes()
+        data = encode_can_command(
+            payload,
+            alive_counter=self._alive_counter,
+            can_id=self.can_id,
+        )
 
         try:
             msg = can.Message(
@@ -219,77 +204,100 @@ class CANSenderThread(threading.Thread):
                 is_extended_id=False,
             )
             self._bus.send(msg)
+            self._alive_counter = (self._alive_counter + 1) & 0x0F
+            if not self._has_sent_command:
+                # Mở cửa sổ watchdog đầy đủ cho gói echo đầu tiên sau khi bắt đầu phát
+                self._has_sent_command = True
+                self._last_echo_alive_time = time.time()
         except Exception as e:
             _safe_print(f"[CAN] Loi truyen du lieu: {e}")
-            payload.can_bus_ok = False
             self._close_handle()
 
     # ── Nhận phản hồi từ ECU Alert (CAN ID 0x201) ─────────────────────────────
 
     def _recv_feedback(self):
         """
-        Đọc không chặn các frame CAN phản hồi (0x201) từ ECU Alert ESP32.
-        Giải mã và cập nhật trạng thái kết nối / sức khỏe phần cứng vào SharedState.
+        Drain toàn bộ RX FIFO không chặn để lấy các frame 0x201 hợp lệ từ ESP32.
+        Chỉ làm mới timestamp watchdog khi CRC-8 khớp và alive counter tiến triển.
         """
         if not self.is_connected:
             return
 
         try:
-            # Đọc không chặn (timeout=0)
-            msg = self._bus.recv(timeout=0)
-            if msg is None:
-                return
+            while True:
+                msg = self._bus.recv(timeout=0)
+                if msg is None:
+                    break
 
-            # Chỉ xử lý frame phản hồi từ ECU Alert
-            if msg.arbitration_id != self.feedback_id:
-                return
-            if msg.dlc < 5:
-                return
+                if msg.is_extended_id or msg.is_remote_frame:
+                    continue
+                if msg.arbitration_id != self.feedback_id:
+                    continue
+                if len(msg.data) != CAN_DLC_ALERT_FEEDBACK:
+                    continue
 
-            # Giải mã frame 0x201
-            executing_state = msg.data[0] & 0x03
-            hw_health       = msg.data[1]
-            echo_alive      = msg.data[2] & 0x0F
-            esp32_alive     = msg.data[3] & 0x0F
-            error_code      = msg.data[4]
+                fb = decode_can_feedback(bytes(msg.data), can_id=self.feedback_id)
+                if fb is None:
+                    # Frame sai CRC-8 -> bỏ qua, không làm mới watchdog hay state
+                    continue
 
-            now = time.time()
-            self._last_feedback_time = now
-            self._alert_ecu_connected = True
+                now = time.time()
+                if not self._has_received_feedback:
+                    self._has_received_feedback = True
+                    self._prev_esp32_alive = fb.esp32_alive
+                    self._prev_echo_alive = fb.echo_alive
+                    self._last_esp32_alive_time = now
+                    self._last_echo_alive_time = now
+                else:
+                    if fb.esp32_alive != self._prev_esp32_alive:
+                        self._prev_esp32_alive = fb.esp32_alive
+                        self._last_esp32_alive_time = now
 
-            # Cập nhật SharedState nếu có
-            if self._shared_state is not None:
-                with self._shared_state.lock:
-                    self._shared_state.alert_ecu_connected = True
-                    self._shared_state.alert_ecu_state = executing_state
-                    self._shared_state.alert_ecu_hw_health = hw_health
-                    self._shared_state.alert_ecu_error_code = error_code
-                    self._shared_state.last_feedback_time = now
+                    if not self._has_sent_command:
+                        self._prev_echo_alive = fb.echo_alive
+                        self._last_echo_alive_time = now
+                    elif fb.echo_alive != self._prev_echo_alive:
+                        self._prev_echo_alive = fb.echo_alive
+                        self._last_echo_alive_time = now
 
+                if self._shared_state is not None:
+                    with self._shared_state.lock:
+                        self._shared_state.alert_ecu_state = fb.executing_state
+                        self._shared_state.alert_ecu_sd_ok = fb.sd_ok
+                        self._shared_state.alert_ecu_i2s_ok = fb.i2s_ok
+                        self._shared_state.alert_ecu_echo_alive = fb.echo_alive
+                        self._shared_state.alert_ecu_esp32_alive = fb.esp32_alive
+                        self._shared_state.last_feedback_time = now
         except Exception:
             # Không để lỗi recv làm crash thread
             pass
 
     def _update_watchdog(self):
-        """Cập nhật trạng thái watchdog: ECU Alert offline nếu quá thời gian chờ."""
-        if self._last_feedback_time == 0.0:
-            # Chưa bao giờ nhận được phản hồi
+        """
+        Cập nhật trạng thái watchdog: ECU Alert chỉ online khi cả esp32_alive và
+        echo_alive đều tiến triển trong khoảng watchdog_timeout.
+        """
+        if not self._has_received_feedback:
             return
 
         now = time.time()
         was_connected = self._alert_ecu_connected
 
-        if now - self._last_feedback_time > self.watchdog_timeout:
-            self._alert_ecu_connected = False
-            if was_connected:
-                _safe_print("[CAN] ECU Alert OFFLINE — khong nhan duoc phan hoi")
-        else:
-            self._alert_ecu_connected = True
+        esp32_ok = (now - self._last_esp32_alive_time) <= self.watchdog_timeout
+        echo_ok = (
+            (not self._has_sent_command)
+            or ((now - self._last_echo_alive_time) <= self.watchdog_timeout)
+        )
+        is_online = esp32_ok and echo_ok
 
-        # Cập nhật SharedState
+        self._alert_ecu_connected = is_online
+        if was_connected and not is_online:
+            reason = "esp32_alive" if not esp32_ok else "echo_alive"
+            _safe_print(f"[CAN] ECU Alert OFFLINE — qua han watchdog ({reason})")
+
         if self._shared_state is not None:
             with self._shared_state.lock:
-                self._shared_state.alert_ecu_connected = self._alert_ecu_connected
+                self._shared_state.alert_ecu_connected = is_online
 
     # ── Dọn dẹp & Giải phóng ──────────────────────────────────────────────────
 
@@ -301,6 +309,7 @@ class CANSenderThread(threading.Thread):
             except Exception:
                 pass
             self._bus = None
+        self._has_sent_command = False
         if self._shared_state is not None:
             with self._shared_state.lock:
                 self._shared_state.can_bus_ok = False

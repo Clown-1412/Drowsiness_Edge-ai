@@ -176,7 +176,7 @@ def main():
                 level_id       = state.level_id
                 buffer_ready   = state.buffer_ready
 
-            # ── Build Payload 8-byte (thống nhất cho cả Serial UART và CAN Bus) ──
+            # ── Build Payload thuần (2-byte khi đóng gói kèm CRC-8) ──
             payload = build_can_payload(level_id, face_detected, buffer_ready)
 
             # ── Gửi Serial sang ESP32 (On-Change + Heartbeat do SerialDebugger quản lý) ──
@@ -194,7 +194,8 @@ def main():
                 state.camera_fps    = camera_fps
                 alert_ecu_connected = state.alert_ecu_connected
                 alert_ecu_state     = state.alert_ecu_state
-                alert_ecu_hw_health = state.alert_ecu_hw_health
+                alert_ecu_sd_ok     = state.alert_ecu_sd_ok
+                alert_ecu_i2s_ok    = state.alert_ecu_i2s_ok
 
             # ── Render Bounding Box + HUD Overlay lên frame ──
             renderer.draw(
@@ -209,7 +210,8 @@ def main():
                 face_detected=face_detected,
                 alert_ecu_connected=alert_ecu_connected,
                 alert_ecu_state=alert_ecu_state,
-                alert_ecu_hw_health=alert_ecu_hw_health,
+                alert_ecu_sd_ok=alert_ecu_sd_ok,
+                alert_ecu_i2s_ok=alert_ecu_i2s_ok,
                 hud_overlay_enabled=HUD_OVERLAY_ENABLED,
                 face_bbox_enabled=FACE_BBOX_ENABLED,
                 face_bbox=face_bbox,
