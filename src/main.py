@@ -168,9 +168,10 @@ def main():
                 buffer_ready        = state.buffer_ready
                 alert_ecu_connected = state.alert_ecu_connected
                 alert_ecu_state     = state.alert_ecu_state
-                alert_ecu_hw_health = state.alert_ecu_hw_health
+                alert_ecu_sd_ok     = state.alert_ecu_sd_ok
+                alert_ecu_i2s_ok    = state.alert_ecu_i2s_ok
 
-            # ── Build Payload 8-byte (CAN Bus 2.0B) ──
+            # ── Build Payload thuần (2-byte khi đóng gói kèm CRC-8) ──
             payload = build_can_payload(level_id, face_detected, buffer_ready)
 
             # ── Đẩy payload sang CAN Sender Thread (non-blocking) ──
@@ -189,7 +190,8 @@ def main():
                 face_detected=face_detected,
                 alert_ecu_connected=alert_ecu_connected,
                 alert_ecu_state=alert_ecu_state,
-                alert_ecu_hw_health=alert_ecu_hw_health,
+                alert_ecu_sd_ok=alert_ecu_sd_ok,
+                alert_ecu_i2s_ok=alert_ecu_i2s_ok,
                 hud_overlay_enabled=HUD_OVERLAY_ENABLED,
                 face_bbox_enabled=FACE_BBOX_ENABLED,
                 face_bbox=face_bbox,

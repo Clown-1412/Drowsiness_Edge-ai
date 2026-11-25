@@ -43,12 +43,14 @@ class SharedState:
     camera_fps:    float = 0.0
     can_bus_ok:    bool  = False
 
-    # ── ECU Alert Feedback (CAN 0x201 — từ ESP32 gửi về) ──
-    alert_ecu_connected:  bool  = False   # True khi nhận được gói 0x201 trong khoảng watchdog
-    alert_ecu_state:      int   = 0       # Trạng thái cảnh báo đang thực thi (0=IDLE, 1=DROWSY, 2=DOZING, 3=NO_FACE)
-    alert_ecu_hw_health:  int   = 0x07    # Bitfield sức khỏe phần cứng (bit0=SD, bit1=I2S, bit2=Buzzer)
-    alert_ecu_error_code: int   = 0       # Mã lỗi chi tiết từ ESP32
-    last_feedback_time:   float = 0.0     # time.time() lần cuối nhận gói 0x201
+    # ── ECU Alert Feedback (CAN 0x201 — từ ESP32 gửi về, DLC=3) ──
+    alert_ecu_connected:   bool  = False  # True khi esp32_alive & echo_alive tiến triển trong watchdog
+    alert_ecu_state:       int   = 0      # Trạng thái cảnh báo đang thực thi (0=IDLE, 1=DROWSY, 2=DOZING, 3=NO_FACE)
+    alert_ecu_sd_ok:       bool  = False  # Trạng thái thật MicroSD trên ESP32
+    alert_ecu_i2s_ok:      bool  = False  # Trạng thái thật I2S Audio DAC trên ESP32
+    alert_ecu_echo_alive:  int   = 0      # Echo alive_counter từ 0x200
+    alert_ecu_esp32_alive: int   = 0      # Rolling counter nội bộ ESP32
+    last_feedback_time:    float = 0.0    # time.time() lần cuối nhận gói 0x201 hợp lệ
 
     def get_telemetry_snapshot(self) -> dict:
         """
@@ -77,11 +79,13 @@ class SharedState:
                         'connected': self.alert_ecu_connected,
                         'executing_state': self.alert_ecu_state,
                         'hw_health': {
-                            'sd_card': bool(self.alert_ecu_hw_health & 0x01),
-                            'i2s_dac': bool(self.alert_ecu_hw_health & 0x02),
-                            'buzzer': bool(self.alert_ecu_hw_health & 0x04),
+                            'sd_card': self.alert_ecu_sd_ok,
+                            'i2s_dac': self.alert_ecu_i2s_ok,
+                            'buzzer': True,  # Compatibility adapter cho Demo UI (GPIO buzzer không có phản hồi phần cứng)
                         },
-                        'error_code': self.alert_ecu_error_code,
+                        'echo_alive': self.alert_ecu_echo_alive,
+                        'esp32_alive': self.alert_ecu_esp32_alive,
+                        'error_code': 0,     # Compatibility adapter cho Demo UI
                     },
                 },
                 'system_health': {
