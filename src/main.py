@@ -175,6 +175,8 @@ def main():
                 region_weights = list(state.region_weights)
                 level_id       = state.level_id
                 buffer_ready   = state.buffer_ready
+                inference_fps  = state.inference_fps
+                total_infer_ms = state.total_infer_ms
 
             # ── Build Payload thuần (2-byte khi đóng gói kèm CRC-8) ──
             payload = build_can_payload(level_id, face_detected, buffer_ready)
@@ -215,6 +217,8 @@ def main():
                 hud_overlay_enabled=HUD_OVERLAY_ENABLED,
                 face_bbox_enabled=FACE_BBOX_ENABLED,
                 face_bbox=face_bbox,
+                inference_fps=inference_fps,
+                total_infer_ms=total_infer_ms,
             )
 
             # ── Đẩy video frame & telemetry sang Dashboard Bridge (non-blocking) ──

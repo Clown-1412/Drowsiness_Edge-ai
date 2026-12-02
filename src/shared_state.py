@@ -42,10 +42,15 @@ class SharedState:
     label_text:           str   = "Buffering (3.2s)..."
     label_color:          Tuple[int, int, int] = (255, 255, 255)
 
-    # ── Hệ thống ──
-    inference_fps: float = 0.0
-    camera_fps:    float = 0.0
-    can_bus_ok:    bool  = False
+    # ── Hệ thống & Hiệu năng AI ──
+    inference_fps:     float = 0.0        # FPS suy luận thực tế của AI (1000 / avg_total_infer_ms)
+    extractor_ms:      float = 0.0        # Độ trễ Feature Extractor (NPU RKNN / ONNX) (ms)
+    tcn_ms:            float = 0.0        # Độ trễ TCN Classifier (CPU ONNX) (ms)
+    total_infer_ms:    float = 0.0        # Tổng độ trễ suy luận thuần 2 model (extractor_ms + tcn_ms) (ms)
+    infer_p95_ms:      float = 0.0        # Độ trễ phân vị 95 (phát hiện spike / thermal throttling) (ms)
+    inference_backend: str   = "INIT"     # Backend thực thi Extractor (RKNN_NPU / ONNX_CUDA / ...)
+    camera_fps:        float = 0.0
+    can_bus_ok:        bool  = False
 
     # ── ECU Alert Feedback (CAN 0x201 — từ ESP32 gửi về, DLC=3) ──
     alert_ecu_connected:   bool  = False  # True khi esp32_alive & echo_alive tiến triển trong watchdog
@@ -76,6 +81,11 @@ class SharedState:
                     'buffer_ready': self.buffer_ready,
                     'is_yawning': self.is_recently_yawning,
                     'inference_fps': self.inference_fps,
+                    'extractor_ms': self.extractor_ms,
+                    'tcn_ms': self.tcn_ms,
+                    'total_infer_ms': self.total_infer_ms,
+                    'infer_p95_ms': self.infer_p95_ms,
+                    'inference_backend': self.inference_backend,
                     'camera_fps': self.camera_fps,
                 },
                 'can_network': {

@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from typing import Optional
 
 if sys.platform == 'win32':
     try:
@@ -28,6 +30,7 @@ from src.config import (
     EXTRACTOR_ONNX, EXTRACTOR_RKNN, CLASSIFIER_ONNX,
     SEQ_LEN, SAMPLE_INTERVAL,
     DROWSY_THRESHOLD, MAR_THRESHOLD, ALPHA, YAWN_COOLDOWN_SEC,
+    PERF_WINDOW_SIZE, PERF_WARMUP_STEPS, PERF_LOG_ENABLED, PERF_LOG_INTERVAL,
     setup_cuda_dlls,
 )
 from src.inference.preprocessor import preprocess_crop_uint8, to_onnx_input
@@ -49,6 +52,97 @@ except ImportError:
 # ── Nạp DLL CUDA TRƯỚC khi import onnxruntime ──
 setup_cuda_dlls()
 import onnxruntime as ort
+
+
+def _read_soc_temp_c() -> Optional[float]:
+    """Đọc nhiệt độ SoC (°C) trên Linux/Orange Pi 5. Trả về None nếu không khả dụng."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        with open('/sys/class/thermal/thermal_zone0/temp', 'r', encoding='utf-8') as f:
+            raw = float(f.read().strip())
+        return raw / 1000.0 if raw > 200.0 else raw
+    except Exception:
+        return None
+
+
+@dataclass(frozen=True)
+class PerfSnapshot:
+    """Ảnh chụp hiệu năng suy luận thuần của 2 mô hình AI (Extractor + TCN)."""
+    extractor_ms: float
+    tcn_ms: float
+    total_infer_ms: float
+    infer_p95_ms: float
+    inference_fps: float
+
+
+class InferencePerfTracker:
+    """
+    Theo dõi độ trễ thực tế (ms) và FPS suy luận thuần của 2 mô hình AI:
+      - Feature Extractor (RKNN NPU / ONNX)
+      - TCN Classifier (ONNX CPU)
+
+    Cơ chế:
+      - Bỏ qua `warmup_steps` mẫu đầu khỏi cửa sổ trượt (Avg/P95), nhưng vẫn trả
+        giá trị tức thời để UI không báo 0 FPS / AI Engine inactive lúc khởi động.
+      - Tách riêng giai đoạn buffering (< SEQ_LEN, chưa chạy TCN) để không trộn
+        mẫu thiếu TCN vào cửa sổ `total_times`.
+    """
+
+    def __init__(self, window_size: int = PERF_WINDOW_SIZE,
+                 warmup_steps: int = PERF_WARMUP_STEPS):
+        self.window_size = max(1, int(window_size))
+        self.warmup_steps = max(0, int(warmup_steps))
+        self._ext_times: deque = deque(maxlen=self.window_size)
+        self._tcn_times: deque = deque(maxlen=self.window_size)
+        self._total_times: deque = deque(maxlen=self.window_size)
+        self._ext_count: int = 0
+        self._tcn_count: int = 0
+
+    def record(self, extractor_ms: float, tcn_ms: Optional[float] = None) -> PerfSnapshot:
+        """
+        Ghi nhận thời gian suy luận thuần (ms) cho 1 bước.
+
+        Args:
+            extractor_ms: Độ trễ thuần của Feature Extractor (ms).
+            tcn_ms:       Độ trễ thuần của TCN Classifier (ms),
+                          hoặc None khi đang buffering (chưa đủ SEQ_LEN frame).
+        """
+        ext_ms = max(0.0, float(extractor_ms))
+        self._ext_count += 1
+        if self._ext_count > self.warmup_steps:
+            self._ext_times.append(ext_ms)
+
+        avg_ext = float(np.mean(self._ext_times)) if self._ext_times else ext_ms
+
+        if tcn_ms is not None:
+            t_ms = max(0.0, float(tcn_ms))
+            total_ms = ext_ms + t_ms
+            self._tcn_count += 1
+            if self._tcn_count > self.warmup_steps:
+                self._tcn_times.append(t_ms)
+                self._total_times.append(total_ms)
+
+            avg_tcn = float(np.mean(self._tcn_times)) if self._tcn_times else t_ms
+            if self._total_times:
+                avg_total = float(np.mean(self._total_times))
+                p95_ms = float(np.percentile(self._total_times, 95))
+            else:
+                avg_total = avg_ext + avg_tcn
+                p95_ms = total_ms
+        else:
+            avg_tcn = 0.0
+            avg_total = avg_ext
+            p95_ms = float(np.percentile(self._ext_times, 95)) if self._ext_times else ext_ms
+
+        ai_fps = 1000.0 / max(avg_total, 0.001)
+        return PerfSnapshot(
+            extractor_ms=avg_ext,
+            tcn_ms=avg_tcn,
+            total_infer_ms=avg_total,
+            infer_p95_ms=p95_ms,
+            inference_fps=ai_fps,
+        )
 
 
 class InferenceEngine(threading.Thread):
@@ -81,7 +175,14 @@ class InferenceEngine(threading.Thread):
             yawn_cooldown_sec=YAWN_COOLDOWN_SEC,
         )
 
-        # Khởi tạo ONNX sessions
+        # Bộ đo độ trễ thực tế & FPS suy luận thuần 2 model
+        self._perf = InferencePerfTracker(
+            window_size=PERF_WINDOW_SIZE,
+            warmup_steps=PERF_WARMUP_STEPS,
+        )
+        self._backend_name: str = "INIT"
+
+        # Khởi tạo ONNX / RKNN sessions
         self._init_sessions()
 
     def _init_sessions(self):
@@ -103,6 +204,7 @@ class InferenceEngine(threading.Thread):
                 if ret != 0:
                     raise RuntimeError(f"init_runtime failed (code={ret})")
                 self._use_rknn = True
+                self._backend_name = "RKNN_NPU"
                 print("🚀 Feature Extractor: RKNN NPU (NPU_CORE_0)")
             except Exception as e:
                 print(f"⚠️  RKNN init thất bại: {e} — fallback về ONNX")
@@ -126,6 +228,12 @@ class InferenceEngine(threading.Thread):
                 EXTRACTOR_ONNX, providers=ext_providers
             )
             active_provider = self.session_extractor.get_providers()[0]
+            provider_map = {
+                'CUDAExecutionProvider': 'ONNX_CUDA',
+                'DmlExecutionProvider': 'ONNX_DML',
+                'CPUExecutionProvider': 'ONNX_CPU',
+            }
+            self._backend_name = provider_map.get(active_provider, f"ONNX_{active_provider}")
             print(f"🚀 Feature Extractor: ONNX ({active_provider})")
 
         # ── TCN Classifier: luôn ONNX CPU ──
@@ -137,26 +245,25 @@ class InferenceEngine(threading.Thread):
         self.session_classifier = ort.InferenceSession(
             CLASSIFIER_ONNX, providers=['CPUExecutionProvider']
         )
+        with self.shared_state.lock:
+            self.shared_state.inference_backend = self._backend_name
         print("🧠 TCN Classifier: ONNX (CPUExecutionProvider)")
 
     def run(self):
         """Vòng lặp inference — chạy trên thread riêng."""
         print("🧠 Inference thread started")
         last_inference_time = time.time()
-        prev_tick_time = time.time()
+        last_perf_log_time = last_inference_time
 
         while not self._stopped:
             current_time = time.time()
             elapsed = current_time - last_inference_time
 
-            # ── Đợi đủ SAMPLE_INTERVAL (200ms) ──
+            # ── Đợi đủ SAMPLE_INTERVAL (200ms = 5Hz sampling rate cho TCN) ──
             if elapsed < SAMPLE_INTERVAL:
                 time.sleep(0.01)  # Sleep ngắn tránh busy-wait
                 continue
 
-            # Tính FPS suy luận thực tế (mỗi ~200ms = 5 FPS)
-            actual_fps = 1.0 / max(current_time - prev_tick_time, 0.001)
-            prev_tick_time = current_time
             last_inference_time = current_time
 
             # ── Đọc crops từ SharedState ──
@@ -171,7 +278,11 @@ class InferenceEngine(threading.Thread):
             # Bỏ qua nếu không có mặt
             if not detected or face is None or eye is None or mouth is None:
                 with self.shared_state.lock:
-                    self.shared_state.inference_fps = 0.0
+                    self.shared_state.inference_fps  = 0.0
+                    self.shared_state.extractor_ms   = 0.0
+                    self.shared_state.tcn_ms         = 0.0
+                    self.shared_state.total_infer_ms = 0.0
+                    self.shared_state.infer_p95_ms   = 0.0
                 continue
 
             # ── Tiền xử lý siêu nhẹ: chỉ resize ra uint8 NHWC (1, 224, 224, 3) ──
@@ -179,22 +290,25 @@ class InferenceEngine(threading.Thread):
             e_uint8 = preprocess_crop_uint8(eye)
             m_uint8 = preprocess_crop_uint8(mouth)
 
-            # ── Feature Extraction — RKNN NPU hoặc ONNX fallback ──
+            # ── Feature Extraction — đo thuần thời gian suy luận model ──
             if self._use_rknn:
                 # RKNN NPU nhận trực tiếp uint8 NHWC, tự động chuẩn hóa ImageNet ở phần cứng
+                t_ext_start = time.perf_counter()
                 outputs = self.rknn.inference(inputs=[f_uint8, e_uint8, m_uint8])
+                extractor_ms = (time.perf_counter() - t_ext_start) * 1000.0
                 frame_feature = outputs[0]    # [1, 256] float
                 attn_w = outputs[1]           # [1, 3]  float
             else:
-                # ONNX Fallback: chuẩn hóa ImageNet float32 NCHW (1, 3, 224, 224)
-                frame_feature, attn_w = self.session_extractor.run(
-                    None,
-                    {
-                        'face_input': to_onnx_input(f_uint8),
-                        'eye_input': to_onnx_input(e_uint8),
-                        'mouth_input': to_onnx_input(m_uint8),
-                    }
-                )
+                # ONNX Fallback: chuẩn hóa ImageNet float32 NCHW trước khi bấm giờ model
+                ext_inputs = {
+                    'face_input': to_onnx_input(f_uint8),
+                    'eye_input': to_onnx_input(e_uint8),
+                    'mouth_input': to_onnx_input(m_uint8),
+                }
+                t_ext_start = time.perf_counter()
+                frame_feature, attn_w = self.session_extractor.run(None, ext_inputs)
+                extractor_ms = (time.perf_counter() - t_ext_start) * 1000.0
+
             region_weights = attn_w[0].tolist()
             self.feature_buffer.append(frame_feature[0])   # shape: (256,)
 
@@ -205,10 +319,13 @@ class InferenceEngine(threading.Thread):
                     list(self.feature_buffer), axis=0
                 )[np.newaxis].astype(np.float32)
 
+                t_tcn_start = time.perf_counter()
                 probs = self.session_classifier.run(
                     None, {'sequence_features': feat_seq}
                 )[0][0]   # shape: (2,) — [prob_drowsy, prob_alert]
+                tcn_ms = (time.perf_counter() - t_tcn_start) * 1000.0
 
+                perf = self._perf.record(extractor_ms=extractor_ms, tcn_ms=tcn_ms)
                 raw_drowsy_prob = float(probs[0])
 
                 # Tính is_recently_yawning — sử dụng last_yawn_time
@@ -225,20 +342,44 @@ class InferenceEngine(threading.Thread):
                 # ── Cập nhật SharedState ──
                 with self.shared_state.lock:
                     self.shared_state.level_id             = state.level_id
-                    self.shared_state.smoothed_drowsy_prob  = state.smoothed_drowsy_prob
-                    self.shared_state.raw_drowsy_prob       = raw_drowsy_prob
-                    self.shared_state.region_weights        = region_weights
-                    self.shared_state.is_recently_yawning   = is_recently_yawning
-                    self.shared_state.buffer_ready          = True
-                    self.shared_state.label_text            = state.label_text
-                    self.shared_state.label_color           = state.color
-                    self.shared_state.inference_fps         = actual_fps
+                    self.shared_state.smoothed_drowsy_prob = state.smoothed_drowsy_prob
+                    self.shared_state.raw_drowsy_prob      = raw_drowsy_prob
+                    self.shared_state.region_weights       = region_weights
+                    self.shared_state.is_recently_yawning  = is_recently_yawning
+                    self.shared_state.buffer_ready         = True
+                    self.shared_state.label_text           = state.label_text
+                    self.shared_state.label_color          = state.color
+                    self.shared_state.inference_fps        = perf.inference_fps
+                    self.shared_state.extractor_ms         = perf.extractor_ms
+                    self.shared_state.tcn_ms               = perf.tcn_ms
+                    self.shared_state.total_infer_ms       = perf.total_infer_ms
+                    self.shared_state.infer_p95_ms         = perf.infer_p95_ms
 
             else:
-                # Chưa đủ buffer — chỉ cập nhật region weights & inference_fps
+                # Chưa đủ buffer — chỉ cập nhật region weights & hiệu năng Extractor
+                perf = self._perf.record(extractor_ms=extractor_ms, tcn_ms=None)
                 with self.shared_state.lock:
                     self.shared_state.region_weights = region_weights
-                    self.shared_state.inference_fps  = actual_fps
+                    self.shared_state.inference_fps  = perf.inference_fps
+                    self.shared_state.extractor_ms   = perf.extractor_ms
+                    self.shared_state.tcn_ms         = perf.tcn_ms
+                    self.shared_state.total_infer_ms = perf.total_infer_ms
+                    self.shared_state.infer_p95_ms   = perf.infer_p95_ms
+
+            # ── Log hiệu năng định kỳ (tùy chọn qua config.PERF_LOG_ENABLED) ──
+            if PERF_LOG_ENABLED and (current_time - last_perf_log_time) >= PERF_LOG_INTERVAL:
+                last_perf_log_time = current_time
+                budget_pct = (perf.total_infer_ms / (SAMPLE_INTERVAL * 1000.0)) * 100.0
+                soc_temp = _read_soc_temp_c()
+                temp_str = f" | SoC: {soc_temp:.1f}°C" if soc_temp is not None else ""
+                print(
+                    f"[Perf][{self._backend_name}] "
+                    f"AI: {perf.total_infer_ms:.1f}ms "
+                    f"(Ext: {perf.extractor_ms:.1f}ms | TCN: {perf.tcn_ms:.1f}ms | "
+                    f"P95: {perf.infer_p95_ms:.1f}ms) | "
+                    f"Real FPS: {perf.inference_fps:.1f} | "
+                    f"Budget: {budget_pct:.1f}%{temp_str}"
+                )
 
     def stop(self):
         """Dừng thread và giải phóng tài nguyên NPU (nếu có)."""

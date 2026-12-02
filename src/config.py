@@ -96,6 +96,14 @@ STREAM_JPEG_QUALITY  = 70             # Chất lượng nén JPEG (0–100, 70 =
 SHM_VIDEO_NAME       = 'dms_video_shm'  # Tên POSIX Shared Memory cho video frames
 TELEMETRY_PUSH_HZ    = 10             # Tần suất đẩy telemetry JSON (Hz)
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Cấu hình Đo hiệu năng suy luận AI (Latency & Real AI FPS)
+# ──────────────────────────────────────────────────────────────────────────────
+PERF_WINDOW_SIZE  = 15       # Số mẫu cửa sổ trượt (15 mẫu @ 5Hz ≈ 3.0 giây)
+PERF_WARMUP_STEPS = 5        # Bỏ qua 5 mẫu đầu tiên khỏi thống kê Avg/P95
+PERF_LOG_ENABLED  = False    # Bật/tắt in log benchmark định kỳ ra console
+PERF_LOG_INTERVAL = 5.0      # Chu kỳ in log hiệu năng (giây)
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Hàm hỗ trợ
