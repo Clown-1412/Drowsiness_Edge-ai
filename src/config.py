@@ -104,6 +104,27 @@ PERF_WARMUP_STEPS = 5        # Bỏ qua 5 mẫu đầu tiên khỏi thống kê 
 PERF_LOG_ENABLED  = False    # Bật/tắt in log benchmark định kỳ ra console
 PERF_LOG_INTERVAL = 5.0      # Chu kỳ in log hiệu năng (giây)
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Cấu hình Tối ưu Phần cứng Edge (RK3588 NPU & Chống tranh chấp CPU)
+# ──────────────────────────────────────────────────────────────────────────────
+# Chọn chế độ nhân NPU cho dms_feature_extractor.rknn:
+#   'NPU_CORE_0'     : 1 nhân NPU (tiết kiệm điện nhất, chừa 2 nhân NPU cho tác vụ khác)
+#   'NPU_CORE_0_1'   : 2 nhân NPU (cân bằng tốc độ / điện năng, chừa 1 nhân dự phòng)
+#   'NPU_CORE_0_1_2' : Gộp cả 3 nhân NPU (tốc độ suy luận cao nhất, sai số = 0)
+RKNN_CORE_MASK = 'NPU_CORE_0_1'
+
+# Phân tách cụm nhân big.LITTLE chống tranh chấp CPU (tự động bỏ qua trên Windows
+# hoặc thiết bị Linux không có đủ danh sách nhân tương ứng):
+CPU_AFFINITY_ENABLED = True
+IO_CPU_CORES         = (0, 1, 2, 3)   # 4x Cortex-A55: Camera I/O, CAN Bus, Web Bridge
+MP_CPU_CORES         = (4, 5)         # 2x Cortex-A76: MediaPipe FaceLandmarker + Main
+AI_CPU_CORES         = (6, 7)         # 2x Cortex-A76: TCN Classifier + RKNN Host
+
+# Cấu hình luồng ONNX Runtime cho dms_tcn_classifier.onnx:
+TCN_INTRA_THREADS  = 2       # Khớp số nhân AI_CPU_CORES, tránh tạo 8 thread gây nghẽn
+TCN_INTER_THREADS  = 1       # TCN chạy tuần tự từng layer
+TCN_ALLOW_SPINNING = False   # False = tắt spin-wait, giải phóng CPU về 0% khi chờ nhịp 5Hz
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Hàm hỗ trợ

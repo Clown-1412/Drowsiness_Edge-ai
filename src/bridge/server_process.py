@@ -54,6 +54,8 @@ from fastapi.responses import StreamingResponse, JSONResponse
 
 from src.bridge.ipc_manager import VideoSharedMemory
 from src.bridge.stream_worker import generate_mjpeg_stream
+from src.config import CPU_AFFINITY_ENABLED, IO_CPU_CORES
+from src.runtime_tuning import apply_thread_affinity
 
 
 def run_dashboard_server(
@@ -69,6 +71,9 @@ def run_dashboard_server(
     """
     # Khôi phục logging chuẩn ngay khi Process 2 vừa khởi động
     _restore_standard_logging()
+    apply_thread_affinity(
+        IO_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role="BridgeServerProcess"
+    )
 
     # ── Attach vào SharedMemory (reader mode — KHÔNG tạo mới) ────────
     video_shm = VideoSharedMemory(

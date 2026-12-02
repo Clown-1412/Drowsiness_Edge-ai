@@ -13,6 +13,9 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python.vision import FaceLandmarker, FaceLandmarkerOptions
 
+from src.config import CPU_AFFINITY_ENABLED, MP_CPU_CORES
+from src.runtime_tuning import temporary_thread_affinity
+
 
 class FaceRegionExtractor:
     """
@@ -59,7 +62,10 @@ class FaceRegionExtractor:
             min_face_detection_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence,
         )
-        self.detector = FaceLandmarker.create_from_options(options)
+        # Gắn tạm affinity sang cụm nhân lớn MP_CPU_CORES để XNNPACK threadpool
+        # chỉ sinh luồng trên Cortex-A76, loại bỏ hiện tượng nhân nhỏ A55 kéo lùi
+        with temporary_thread_affinity(MP_CPU_CORES, enabled=CPU_AFFINITY_ENABLED):
+            self.detector = FaceLandmarker.create_from_options(options)
 
     def _crop_region(self, img: np.ndarray, landmarks,
                      indices: list, pad: float = 0.3) -> np.ndarray:

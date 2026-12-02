@@ -31,10 +31,13 @@ from src.config import (
     SEQ_LEN, SAMPLE_INTERVAL,
     DROWSY_THRESHOLD, MAR_THRESHOLD, ALPHA, YAWN_COOLDOWN_SEC,
     PERF_WINDOW_SIZE, PERF_WARMUP_STEPS, PERF_LOG_ENABLED, PERF_LOG_INTERVAL,
+    RKNN_CORE_MASK, CPU_AFFINITY_ENABLED, AI_CPU_CORES,
+    TCN_INTRA_THREADS, TCN_INTER_THREADS, TCN_ALLOW_SPINNING,
     setup_cuda_dlls,
 )
 from src.inference.preprocessor import preprocess_crop_uint8, to_onnx_input
 from src.classifier.state_machine import DriverStateMachine
+from src.runtime_tuning import apply_thread_affinity, temporary_thread_affinity
 from src.shared_state import SharedState
 
 # ── Detect RKNN availability (graceful fallback) ──
@@ -64,6 +67,57 @@ def _read_soc_temp_c() -> Optional[float]:
         return raw / 1000.0 if raw > 200.0 else raw
     except Exception:
         return None
+
+
+def resolve_rknn_core_mask(mask_name: str, rknn_cls=None):
+    """
+    Ánh xạ chuỗi cấu hình `RKNN_CORE_MASK` sang hằng số phần cứng của `RKNNLite`.
+    Fallback an toàn về `NPU_CORE_0` nếu tên cấu hình không hợp lệ.
+
+    Returns:
+        Tuple (core_mask_value, normalized_mask_name)
+    """
+    cls = rknn_cls if rknn_cls is not None else (RKNNLite if RKNN_AVAILABLE else None)
+    key = (mask_name or "NPU_CORE_0").strip().upper()
+    valid_names = ("NPU_CORE_0", "NPU_CORE_0_1", "NPU_CORE_0_1_2", "NPU_CORE_AUTO")
+
+    if cls is None:
+        return (0, key if key in valid_names else "NPU_CORE_0")
+
+    mapping = {
+        name: getattr(cls, name)
+        for name in valid_names
+        if hasattr(cls, name)
+    }
+    if key in mapping:
+        return mapping[key], key
+
+    fallback_name = "NPU_CORE_0"
+    print(f"⚠️  RKNN_CORE_MASK='{mask_name}' không hợp lệ — fallback về {fallback_name}")
+    return getattr(cls, fallback_name, 0), fallback_name
+
+
+def build_tcn_session_options(
+    intra_threads: int = TCN_INTRA_THREADS,
+    inter_threads: int = TCN_INTER_THREADS,
+    allow_spinning: bool = TCN_ALLOW_SPINNING,
+) -> ort.SessionOptions:
+    """
+    Tạo SessionOptions tối ưu cho TCN Classifier trên CPU:
+      - Giới hạn số luồng khớp cụm nhân riêng (tránh tạo 8 luồng gây tranh chấp với MediaPipe).
+      - Tắt busy-wait spinning khi allow_spinning=False để CPU về 0% lúc chờ nhịp 5Hz.
+      - Hoàn toàn không thay đổi độ chính xác toán học (FP32).
+    """
+    opts = ort.SessionOptions()
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if intra_threads and intra_threads > 0:
+        opts.intra_op_num_threads = int(intra_threads)
+    if inter_threads and inter_threads > 0:
+        opts.inter_op_num_threads = int(inter_threads)
+    if not allow_spinning:
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    return opts
 
 
 @dataclass(frozen=True)
@@ -182,30 +236,33 @@ class InferenceEngine(threading.Thread):
         )
         self._backend_name: str = "INIT"
 
-        # Khởi tạo ONNX / RKNN sessions
-        self._init_sessions()
+        # Khởi tạo ONNX / RKNN sessions trong phạm vi AI_CPU_CORES
+        # để các worker thread nội bộ của ONNX Runtime thừa kế đúng cụm nhân riêng
+        with temporary_thread_affinity(AI_CPU_CORES, enabled=CPU_AFFINITY_ENABLED):
+            self._init_sessions()
 
     def _init_sessions(self):
         """
         Khởi tạo backend suy luận:
           - Feature Extractor: RKNN NPU (ưu tiên) → ONNX fallback
-          - TCN Classifier: luôn ONNX CPUExecutionProvider
+          - TCN Classifier: luôn ONNX CPUExecutionProvider (tối ưu SessionOptions)
         """
         self._use_rknn = False
 
         # ── Feature Extractor: thử RKNN NPU trước ──
         if RKNN_AVAILABLE and os.path.exists(EXTRACTOR_RKNN):
             try:
+                core_mask_val, mask_label = resolve_rknn_core_mask(RKNN_CORE_MASK)
                 self.rknn = RKNNLite()
                 ret = self.rknn.load_rknn(EXTRACTOR_RKNN)
                 if ret != 0:
                     raise RuntimeError(f"load_rknn failed (code={ret})")
-                ret = self.rknn.init_runtime(core_mask=RKNNLite.NPU_CORE_0)
+                ret = self.rknn.init_runtime(core_mask=core_mask_val)
                 if ret != 0:
                     raise RuntimeError(f"init_runtime failed (code={ret})")
                 self._use_rknn = True
-                self._backend_name = "RKNN_NPU"
-                print("🚀 Feature Extractor: RKNN NPU (NPU_CORE_0)")
+                self._backend_name = f"RKNN_{mask_label}"
+                print(f"🚀 Feature Extractor: RKNN NPU ({mask_label})")
             except Exception as e:
                 print(f"⚠️  RKNN init thất bại: {e} — fallback về ONNX")
                 self._use_rknn = False
@@ -236,21 +293,30 @@ class InferenceEngine(threading.Thread):
             self._backend_name = provider_map.get(active_provider, f"ONNX_{active_provider}")
             print(f"🚀 Feature Extractor: ONNX ({active_provider})")
 
-        # ── TCN Classifier: luôn ONNX CPU ──
+        # ── TCN Classifier: luôn ONNX CPU với SessionOptions chống tranh chấp ──
         if not os.path.exists(CLASSIFIER_ONNX):
             raise FileNotFoundError(
                 f"❌ Không tìm thấy file ONNX: {CLASSIFIER_ONNX}\n"
                 "Vui lòng chạy export_to_onnx.py trước để xuất mô hình."
             )
+        tcn_opts = build_tcn_session_options()
         self.session_classifier = ort.InferenceSession(
-            CLASSIFIER_ONNX, providers=['CPUExecutionProvider']
+            CLASSIFIER_ONNX,
+            sess_options=tcn_opts,
+            providers=['CPUExecutionProvider'],
         )
         with self.shared_state.lock:
             self.shared_state.inference_backend = self._backend_name
-        print("🧠 TCN Classifier: ONNX (CPUExecutionProvider)")
+        print(
+            f"🧠 TCN Classifier: ONNX (CPUExecutionProvider, "
+            f"threads={TCN_INTRA_THREADS}, spin={TCN_ALLOW_SPINNING})"
+        )
 
     def run(self):
         """Vòng lặp inference — chạy trên thread riêng."""
+        apply_thread_affinity(
+            AI_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role="InferenceThread"
+        )
         print("🧠 Inference thread started")
         last_inference_time = time.time()
         last_perf_log_time = last_inference_time

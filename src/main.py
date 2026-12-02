@@ -42,7 +42,9 @@ from src.config import (
     CAN_FEEDBACK_ID, CAN_WATCHDOG_TIMEOUT,
     HUD_OVERLAY_ENABLED, FACE_BBOX_ENABLED,
     BRIDGE_ENABLED, BRIDGE_HOST, BRIDGE_PORT, SHM_VIDEO_NAME,
+    CPU_AFFINITY_ENABLED, MP_CPU_CORES,
 )
+from src.runtime_tuning import apply_thread_affinity
 from src.shared_state import SharedState
 from src.camera.capture import ThreadedCapture
 from src.detection.face_extractor import FaceRegionExtractor
@@ -121,6 +123,11 @@ def main():
     camera.start()
     inference.start()
     can_sender.start()
+
+    # Gắn Main Thread (MediaPipe + OpenCV Display) vào cụm nhân lớn MP_CPU_CORES
+    apply_thread_affinity(
+        MP_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role="MainThread"
+    )
 
     print("\nTất cả threads đã khởi động")
     print("   Nhấn 'q' để thoát\n")
