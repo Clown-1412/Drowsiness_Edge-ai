@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.utils import configure_win_console
+from src.utils import apply_thread_affinity, configure_win_console
 
 configure_win_console()
 
@@ -32,6 +32,7 @@ from src.config import (
     CAN_FEEDBACK_ID, CAN_WATCHDOG_TIMEOUT,
     HUD_OVERLAY_ENABLED, FACE_BBOX_ENABLED,
     BRIDGE_ENABLED, BRIDGE_HOST, BRIDGE_PORT, SHM_VIDEO_NAME,
+    CPU_AFFINITY_ENABLED, MP_CPU_CORES,
 )
 from src.shared_state import SharedState
 from src.camera.capture import ThreadedCapture
@@ -66,8 +67,8 @@ def main():
         min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
     )
 
-    # ── 4. Khởi tạo Inference Thread (ONNX sessions sẽ load ở đây) ──
-    print("Khởi tạo ONNX Inference Engine...")
+    # ── 4. Khởi tạo Inference Thread (RKNN NPU + ONNX TCN) ──
+    print("Khởi tạo Edge Inference Engine (RKNN + TCN)...")
     inference = InferenceEngine(state)
 
     # ── 5. Khởi tạo Renderer (Frame decorator cho Web Dashboard stream) ──
@@ -112,6 +113,9 @@ def main():
     camera.start()
     inference.start()
     can_sender.start()
+    apply_thread_affinity(
+        MP_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role='MainThread'
+    )
 
     print("\nTất cả threads đã khởi động thành công (Headless Mode)")
     print("   Truy cập Web Dashboard để xem video stream và telemetry")
@@ -170,6 +174,8 @@ def main():
                 alert_ecu_state     = state.alert_ecu_state
                 alert_ecu_sd_ok     = state.alert_ecu_sd_ok
                 alert_ecu_i2s_ok    = state.alert_ecu_i2s_ok
+                inference_fps       = state.inference_fps
+                total_infer_ms      = state.total_infer_ms
 
             # ── Build Payload thuần (2-byte khi đóng gói kèm CRC-8) ──
             payload = build_can_payload(level_id, face_detected, buffer_ready)
@@ -195,6 +201,8 @@ def main():
                 hud_overlay_enabled=HUD_OVERLAY_ENABLED,
                 face_bbox_enabled=FACE_BBOX_ENABLED,
                 face_bbox=face_bbox,
+                inference_fps=inference_fps,
+                total_infer_ms=total_infer_ms,
             )
 
             # ── Đẩy video frame & telemetry sang Dashboard Bridge (non-blocking) ──

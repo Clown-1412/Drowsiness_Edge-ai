@@ -38,6 +38,8 @@ class Renderer:
         hud_overlay_enabled: bool = True,
         face_bbox_enabled: bool = True,
         face_bbox: Optional[Tuple[int, int, int, int]] = None,
+        inference_fps: float = 0.0,
+        total_infer_ms: float = 0.0,
     ) -> np.ndarray:
         """
         Vẽ Bounding Box và HUD Overlay lên frame (in-place). Trả về frame đã vẽ.
@@ -66,6 +68,8 @@ class Renderer:
                 alert_ecu_sd_ok=alert_ecu_sd_ok,
                 alert_ecu_i2s_ok=alert_ecu_i2s_ok,
                 h=h,
+                inference_fps=inference_fps,
+                total_infer_ms=total_infer_ms,
             )
 
         return frame
@@ -148,6 +152,8 @@ class Renderer:
         alert_ecu_sd_ok: bool,
         alert_ecu_i2s_ok: bool,
         h: int,
+        inference_fps: float = 0.0,
+        total_infer_ms: float = 0.0,
     ) -> None:
         """Vẽ bảng thông số HUD làm mờ bằng ROI in-place (không reallocate toàn bộ frame)."""
         overlay_height = 200
@@ -170,13 +176,13 @@ class Renderer:
             0.75, display_color, 2
         )
 
-        # ── Dòng 2: FPS + Drowsy + MAR ──
+        # ── Dòng 2: Cam FPS + AI FPS/Latency + Drowsy + MAR ──
         cv2.putText(
             frame,
-            f"FPS: {camera_fps:.1f} | Model Drowsy: "
-            f"{smoothed_drowsy_prob * 100:.1f}% | MAR: {current_mar:.2f}",
+            f"Cam: {camera_fps:.1f} | AI: {inference_fps:.1f} FPS ({total_infer_ms:.1f}ms) | "
+            f"Drowsy: {smoothed_drowsy_prob * 100:.1f}% | MAR: {current_mar:.2f}",
             (20, h - overlay_height + 65), cv2.FONT_HERSHEY_SIMPLEX,
-            0.5, (255, 255, 255), 1
+            0.46, (255, 255, 255), 1
         )
 
         # ── Dòng 3: Attention weights ──

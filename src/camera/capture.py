@@ -11,6 +11,9 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
+from src.config import CPU_AFFINITY_ENABLED, IO_CPU_CORES
+from src.utils import apply_thread_affinity
+
 
 class ThreadedCapture:
     """
@@ -57,6 +60,9 @@ class ThreadedCapture:
 
     def _capture_loop(self):
         """Vòng lặp đọc frame liên tục — chạy trên thread riêng."""
+        apply_thread_affinity(
+            IO_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role='CameraThread'
+        )
         while not self._stopped:
             ret, frame = self.cap.read()
             if ret:

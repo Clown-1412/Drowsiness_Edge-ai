@@ -25,8 +25,18 @@ import uvicorn
 
 from src.bridge.video_shm import VideoSharedMemory
 from src.bridge.stream_worker import generate_mjpeg_stream
-from src.config import STREAM_TARGET_FPS, STREAM_JPEG_QUALITY, TELEMETRY_PUSH_HZ
-from src.utils import configure_win_console, restore_standard_logging
+from src.config import (
+    CPU_AFFINITY_ENABLED,
+    IO_CPU_CORES,
+    STREAM_JPEG_QUALITY,
+    STREAM_TARGET_FPS,
+    TELEMETRY_PUSH_HZ,
+)
+from src.utils import (
+    apply_thread_affinity,
+    configure_win_console,
+    restore_standard_logging,
+)
 
 
 def run_dashboard_server(
@@ -40,9 +50,12 @@ def run_dashboard_server(
     """
     Entry-point cho Dashboard Server — chạy trên Process 2.
     """
-    # Khởi tạo môi trường console và logging
+    # Khởi tạo môi trường console, logging và gắn nhân I/O
     configure_win_console()
     restore_standard_logging()
+    apply_thread_affinity(
+        IO_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role='BridgeServerProcess'
+    )
 
     # ── Attach vào SharedMemory (reader mode — KHÔNG tạo mới) ────────
     video_shm = VideoSharedMemory(

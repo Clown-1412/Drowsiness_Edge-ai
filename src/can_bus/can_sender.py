@@ -13,12 +13,14 @@ import threading
 from collections import deque
 from typing import Optional
 
+from src.config import CPU_AFFINITY_ENABLED, IO_CPU_CORES
 from src.payload.can_payload import (
     CAN_DLC_ALERT_FEEDBACK,
     CANPayload,
     decode_can_feedback,
     encode_can_command,
 )
+from src.utils import apply_thread_affinity
 
 # ── Import python-can an toàn ──
 try:
@@ -157,6 +159,9 @@ class CANSenderThread(threading.Thread):
 
     def run(self):
         """Vòng lặp gửi dữ liệu định kỳ trên thread riêng."""
+        apply_thread_affinity(
+            IO_CPU_CORES, enabled=CPU_AFFINITY_ENABLED, role='CANSenderThread'
+        )
         _safe_print("[CAN] CAN Sender thread started (Bidirectional E2E mode)")
 
         while not self._stopped:
